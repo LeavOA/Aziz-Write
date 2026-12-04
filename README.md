@@ -2,13 +2,94 @@
 
 > "Aziz! Light!" — *The Fifth Element*
 
-Push-to-talk dictation for Windows, built for talking to Claude Code in WezTerm.
+Push-to-talk dictation for Windows, with an experimental Debian/XFCE (X11) port. The Windows workflow was built for Claude Code in WezTerm.
 
 Hold **Win+Q** (or a shortcut of your choice), speak, release. A few seconds
 later the text appears in the WezTerm pane you were in when you pressed the
 key, cleaned up: no "um"s, self-corrections applied ("54, no wait, 53"
 becomes "53"), spoken paths and code written as characters, lists and steps
 formatted as lists.
+
+## Debian / XFCE on X11 (experimental)
+
+From the repo directory:
+
+```sh
+sudo apt install python3-venv python3-tk python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 libportaudio2 xdotool xclip zenity
+python3 -m venv --system-site-packages .venv
+.venv/bin/python -m pip install -r requirements.txt
+/usr/bin/python3 aziz_linux.py configure-shortcut
+.venv/bin/python aziz_write.py
+```
+
+The shortcut command adds **Super+Q** to **Settings → Keyboard → Application
+Shortcuts** without replacing an existing binding. If the standalone **Super_L**
+Whisker Menu shortcut intercepts Super, reassign or remove it there. Ensure the
+XFCE panel has a **Status Tray Plugin** to see the microphone icon and menu.
+
+On first run, the setup window offers to download the speech model. Linux uses
+CPU transcription and defaults to raw text (no agent required); the tray menu
+lets you choose a cleanup agent. Hold **Super+Q** while speaking and release to
+transcribe. The app reactivates the window you started in and pastes there, not
+into the window you switched to. Ordinary applications use window targeting,
+not exact field or browser-tab targeting. On Ghostty, the app uses GTK accessibility
+(AT-SPI) to verify the original terminal pane. If you switch tabs, it searches
+using Ghostty’s default **Ctrl+Page Down** binding and pastes only if it finds
+that exact pane. It does not navigate between splits inside a tab. If accessibility
+is unavailable, the binding is changed, or the pane cannot be verified, the app
+shows the transcript with **Copy to clipboard** and **Discard** instead of guessing.
+Kitty still uses window targeting. Both terminals use **Ctrl+Shift+V** with their
+default bindings; ordinary fields use **Ctrl+V**. Pasting replaces the clipboard.
+
+### Configuring the cleanup agent (Windows and Linux)
+
+Open **Agent → Configure custom command…** in the tray. Choose an executable
+or enter a command on PATH, then put each argument on its own line (no shell
+quoting). **Save** writes the command to `settings.json`; **Save and use** also
+selects it. You can switch back to **Raw transcript** or the built-in **Claude
+Code** entry in the same menu.
+
+- **Pi:** load the **Pi (tools disabled)** example. It requires a configured Pi
+  provider and uses print mode without tools, extensions, or session history.
+- **Codex / OMP:** use the wrapper example as a template. Point the executable
+  field at your wrapper, which should accept `{prompt}` as an argument, read
+  the transcript from stdin, and write just the cleaned text to stdout.
+
+### Choosing and comparing models (Windows and Linux)
+
+Open **Speech recognition…** in the tray for a recommendation based on CPU
+count, available hardware information, and NVIDIA GPU capability and free VRAM.
+Choose any listed model or a compatible CTranslate2 Hugging Face repo ID, then
+choose CPU or CUDA. Save and restart. First-run setup offers to download an
+uncached model. A CUDA startup test runs a short inference; if it raises an
+error the app alerts you and tries the same model on CPU, without changing your
+saved preference.
+
+Open **Compare speech models…**, record once, and enter one model/device pair
+per line (`base cpu`, `small cpu`, `large-v3-turbo cpu`, or `small cuda`, for
+example). Runs are sequential. Each model gets a column with timings, the raw
+transcript above, and the cleaned transcript below. Click a transcript to use
+it as the reference for word-level diffs on the same row in the other columns.
+Green marks additions and red strike-through marks removals. **Clear diff**
+restores the original text. Failed
+runs show their errors and do not fall back to another device, so the timing
+always reflects the device you chose. The app uses the selected cleanup agent,
+which may send the transcripts to a remote provider. Comparison doesn’t paste
+anything into the original window or change your regular dictation settings.
+
+### Optional Linux CUDA backend
+
+CPU is the default. To try CUDA on a supported NVIDIA system, install a working
+proprietary NVIDIA driver and make CUDA 12 cuBLAS and cuDNN 9 available to
+CTranslate2 through the dynamic library search path. Confirm `nvidia-smi` works
+and `.venv/bin/python -c 'import ctranslate2; print(ctranslate2.get_cuda_device_count())'`
+reports at least one device. This only confirms enumeration, not that the model
+can run on the GPU. Set `"device": "cuda"` in `~/.config/aziz-write/settings.json`
+(or under `$XDG_CONFIG_HOME`) and restart. Linux lets CTranslate2 pick the compute
+type by default. Check the tray log for errors; remove the setting or set it to
+`"cpu"` to return to CPU mode. The app does not install GPU drivers or libraries on Linux.
+
+The rest of this README describes the Windows workflow.
 
 ## Why
 

@@ -1,7 +1,8 @@
 faster-whisper==1.2.1
 sounddevice
 numpy
-pynput
+pynput; sys_platform == 'win32'
+python-xlib; sys_platform == 'linux'
 pystray
 pillow
 pyyaml

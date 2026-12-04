@@ -25,12 +25,18 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
-import winreg
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
+
+WINDOWS = sys.platform == "win32"
+LINUX = sys.platform.startswith("linux")
+if WINDOWS:
+    import winreg
+elif LINUX:
+    import aziz_linux
 
 VERSION = "0.2.0"  # a release is the tag v<VERSION>; the workflow checks they match
 REPO = "LeavOA/aziz-write"
@@ -40,19 +46,21 @@ FROZEN = getattr(sys, "frozen", False)  # compiled with PyInstaller (aziz-write.
 # The app's folder. prompt.txt, the log and cuda\ are looked for here: next to
 # the exe when compiled, else next to this file.
 HERE = (Path(sys.executable) if FROZEN else Path(__file__)).resolve().parent
-LOG_PATH = HERE / "aziz-write.log"
+LOG_PATH = (aziz_linux.STATE if LINUX else HERE) / "aziz-write.log"
 MODEL = "large-v3-turbo"
 LANGUAGE = "en"
 SAMPLE_RATE = 16000
 VK_Q = 0x51
 VK_ESCAPE = 0x1B
-PROMPTS_PATH = HERE / "prompts.yaml"  # the cleanup prompts; made from BUILTIN_PROMPTS when missing
-CLAUDE = Path.home() / ".local" / "bin" / "claude.exe"
+PROMPTS_PATH = (aziz_linux.CONFIG if LINUX else HERE) / "prompts.yaml"  # the cleanup prompts; made from BUILTIN_PROMPTS when missing
+CLAUDE = (Path(shutil.which("claude") or Path.home() / ".local/bin/claude") if LINUX
+          else Path.home() / ".local/bin/claude.exe")
 CLEANUP_MODEL = "haiku"
 CLEANUP_TIMEOUT_S = 30
-NO_WINDOW = subprocess.CREATE_NO_WINDOW
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 PYTHONW = HERE / ".venv" / "Scripts" / "pythonw.exe"
-START_MENU = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+APPDATA = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming"))
+START_MENU = APPDATA / "Microsoft" / "Windows" / "Start Menu" / "Programs"
 STARTUP_LINK = START_MENU / "Startup" / "Aziz!Write!.lnk"
 START_MENU_LINK = START_MENU / "Aziz!Write!.lnk"
 # Where the exe installs itself: per user, no administrator needed, and the
@@ -61,7 +69,7 @@ INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Loc
 # Per-user settings: the shortcut, the agent and terminal, where the CUDA
 # libraries and the model were pointed to, whether start-at-login was offered,
 # and the system shortcuts turned off to make room for ours (see Conflict).
-SETTINGS_PATH = Path(os.environ["APPDATA"]) / "Aziz!Write!" / "settings.json"
+SETTINGS_PATH = (aziz_linux.CONFIG if LINUX else APPDATA / "Aziz!Write!") / "settings.json"
 EXPLORER_ADVANCED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
 SINGLE_INSTANCE_MUTEX = "Local\\aziz-write"
 # What you dictate stays out of the log unless this is set, for debugging the
@@ -103,12 +111,15 @@ if sys.stderr is None:  # pythonw and the windowed exe: tqdm would write progres
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 import numpy as np  # noqa: E402
+if LINUX:
+    os.environ.setdefault("PYSTRAY_BACKEND", "gtk")
 import pystray  # noqa: E402
 import sounddevice as sd  # noqa: E402
 import yaml  # noqa: E402
 from faster_whisper import BatchedInferencePipeline, WhisperModel, download_model  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
-from pynput import keyboard  # noqa: E402
+if WINDOWS:
+    from pynput import keyboard  # noqa: E402
 
 
 # --- settings and small Windows helpers --------------------------------------
@@ -152,6 +163,9 @@ def ask(text: str) -> bool:
 
 
 def tell(text: str) -> None:
+    if LINUX:
+        subprocess.run(["zenity", "--info", "--title=Aziz!Write!", "--text", text], check=False)
+        return
     flags = MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST
     ctypes.windll.user32.MessageBoxW(None, text, "Aziz!Write!", flags)
 
@@ -256,38 +270,38 @@ def install_cuda(on_progress) -> None:
         log.info("unpacked %s into %s", zip_path.name, CUDA_DIR)
 
 
-def model_in(folder: Path) -> Path | None:
+def model_in(folder: Path, model: str = MODEL) -> Path | None:
     """The model in folder: the model's files themselves, or a Hugging Face
     cache (or its hub folder) holding them."""
     if all((folder / f).exists() for f in MODEL_FILES):
         return folder
     for cache in (folder, folder / "hub"):
         try:
-            return Path(download_model(MODEL, local_files_only=True, cache_dir=str(cache)))
+            return Path(download_model(model, local_files_only=True, cache_dir=str(cache)))
         except Exception:
             continue
     return None
 
 
-def model_repo() -> str:
-    """The Hugging Face repository faster-whisper gets MODEL from (MODEL itself if it is one)."""
+def model_repo(model: str) -> str:
+    """Resolve a faster-whisper model name or use an explicit repository ID."""
     from faster_whisper import utils as fw_utils
-    return getattr(fw_utils, "_MODELS", {}).get(MODEL, MODEL)
+    return getattr(fw_utils, "_MODELS", {}).get(model, model)
 
 
-def model_download_size() -> int | None:
+def model_download_size(model: str) -> int | None:
     """Bytes a download of the model fetches, asked of Hugging Face; None if it cannot be."""
     from huggingface_hub import HfApi
     try:
-        info = HfApi().model_info(model_repo(), files_metadata=True)
+        info = HfApi().model_info(model_repo(model), files_metadata=True)
     except Exception as e:
-        log.info("could not get the size of the model %s: %s", model_repo(), e)
+        log.info("could not get the size of the model %s: %s", model_repo(model), e)
         return None
     return sum(f.size or 0 for f in info.siblings
                if any(fnmatch.fnmatch(f.rfilename, p) for p in MODEL_FILE_PATTERNS))
 
 
-def download_model_with_progress(on_progress, total: int | None) -> None:
+def download_model_with_progress(model: str, on_progress, total: int | None) -> None:
     """faster-whisper's download of the model, with the byte progress reported
     against total (from model_download_size), or as bytes so far without it."""
     from huggingface_hub import snapshot_download
@@ -310,8 +324,8 @@ def download_model_with_progress(on_progress, total: int | None) -> None:
                 on_progress(f"downloading the model: {done} of {total / 2**20:,.0f} MB ({self.got / total:.0%})"
                             if total else f"downloading the model: {done}")
 
-    log.info("downloading the model %s", model_repo())
-    snapshot_download(model_repo(), tqdm_class=Progress, allow_patterns=list(MODEL_FILE_PATTERNS))
+    log.info("downloading the model %s", model_repo(model))
+    snapshot_download(model_repo(model), tqdm_class=Progress, allow_patterns=list(MODEL_FILE_PATTERNS))
 
 
 class Need:
@@ -397,28 +411,33 @@ class CudaNeed(Need):
 
 
 class ModelNeed(Need):
-    title = f"Speech model ({MODEL})"
     source = "from Hugging Face, into its cache in your profile"
 
+    def __init__(self, model: str):
+        super().__init__()
+        self.model = model
+        self.title = f"Speech model ({model})"
+
     def locate(self):
-        folder = load_settings().get("model_dir")
-        self.found = model_in(Path(folder)) if folder else None
+        settings = load_settings()
+        folder = settings.get("model_dir") if self.model == settings.get("model", MODEL) else None
+        self.found = model_in(Path(folder), self.model) if folder else None
         if self.found is None:
             try:
-                self.found = Path(download_model(MODEL, local_files_only=True))
+                self.found = Path(download_model(self.model, local_files_only=True))
             except Exception:
                 return None
         return self.found
 
     def download_size(self) -> int | None:
-        return model_download_size()
+        return model_download_size(self.model)
 
     def download(self, on_progress) -> None:
-        download_model_with_progress(on_progress, self.size)
+        download_model_with_progress(self.model, on_progress, self.size)
 
     def accept(self, folder: Path) -> str | None:
-        if model_in(folder) is None:
-            return (f"No {MODEL} model in {folder}: it has neither the model's files "
+        if model_in(folder, self.model) is None:
+            return (f"No {self.model} model in {folder}: it has neither the model's files "
                     "(model.bin, config.json, …) nor a Hugging Face cache holding them.")
         update_settings(model_dir=str(folder))
         return None
@@ -591,6 +610,8 @@ TERMINALS = {"wezterm": WezTerm}  # settings "terminal": the key
 
 
 def chosen_terminal():
+    if LINUX:
+        return aziz_linux.TextTarget()
     return TERMINALS.get(load_settings().get("terminal"), WezTerm)()
 
 
@@ -919,7 +940,7 @@ def prompts_window(on_changed) -> None:
     ttk.Button(left, text="Rename…", command=rename).pack(side="left", padx=(4, 0))
     ttk.Button(left, text="Delete", command=delete).pack(side="left", padx=(4, 0))
     ttk.Button(right, text="Restore built-ins", command=restore_builtins).pack(side="left")
-    ttk.Button(right, text="Open prompts.yaml", command=lambda: os.startfile(PROMPTS_PATH)).pack(side="left", padx=(4, 0))
+    ttk.Button(right, text="Open prompts.yaml", command=lambda: open_file(PROMPTS_PATH)).pack(side="left", padx=(4, 0))
     ttk.Button(right, text="Save", command=save).pack(side="left", padx=(12, 0))
     ttk.Button(right, text="Use this prompt", command=use).pack(side="left", padx=(4, 0))
     ttk.Button(right, text="Close", command=close).pack(side="left", padx=(4, 0))
@@ -1021,8 +1042,8 @@ class CommandAgent:
         self.command = [str(arg) for arg in command]
 
     def check(self) -> str | None:
-        if not self.command:
-            return "no agent_command in settings.json"
+        if not self.command or not self.command[0]:
+            return "Choose a cleanup executable first"
         if shutil.which(self.command[0]) is None:
             return f"{self.command[0]} not found"
         return None
@@ -1044,26 +1065,124 @@ class CommandAgent:
         pass
 
 
+@tk_window
+def agent_command_window(on_save) -> None:
+    import tkinter as tk
+    from tkinter import filedialog, ttk
+
+    command = CommandAgent(load_settings().get("agent_command", [])).command
+    root = tk.Tk()
+    root.title("Aziz!Write! — Custom cleanup command")
+    frame = ttk.Frame(root, padding=14)
+    frame.pack(fill="both", expand=True)
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(5, weight=1)
+    executable = tk.StringVar(value=command[0] if command else "")
+    error = tk.StringVar()
+    examples = {
+        "Pi (tools disabled)": ["pi", "--print", "--no-session", "--no-tools", "--no-extensions",
+                                "--no-mcp", "--no-skills", "--no-context-files", "{prompt}"],
+        "Wrapper script example": ["aziz-cleanup", "{prompt}"],
+    }
+    example = tk.StringVar(value="Load example…")
+    picker = ttk.Combobox(frame, textvariable=example, values=list(examples), state="readonly")
+    picker.grid(row=0, column=0, sticky="w", pady=(0, 8))
+    ttk.Label(frame, text="Executable (command on PATH or full path)").grid(row=1, column=0, sticky="w")
+    entry = ttk.Entry(frame, textvariable=executable, width=58)
+    entry.grid(row=2, column=0, sticky="ew", pady=(4, 10))
+
+    def browse():
+        filename = filedialog.askopenfilename(parent=root, title="Choose cleanup executable")
+        if filename:
+            executable.set(filename)
+
+    ttk.Button(frame, text="Browse…", command=browse).grid(row=2, column=1, padx=(6, 0), pady=(4, 10))
+    ttk.Label(frame, text="Arguments (one per line, no shell quoting)").grid(row=3, column=0, sticky="w")
+    ttk.Label(frame, text="{prompt} inserts the selected cleanup prompt. The command reads the transcript\nfrom standard input and writes only the cleaned text to standard output.",
+              justify="left").grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 6))
+    arguments = tk.Text(frame, height=7, width=58, wrap="none")
+    arguments.insert("1.0", "\n".join(command[1:]))
+    arguments.grid(row=5, column=0, columnspan=2, sticky="nsew")
+    ttk.Label(frame, textvariable=error, wraplength=480).grid(row=6, column=0, columnspan=2, sticky="w", pady=6)
+    buttons = ttk.Frame(frame)
+    buttons.grid(row=7, column=0, columnspan=2, sticky="e")
+
+    def load_example(_event):
+        program, *args = examples[example.get()]
+        executable.set(program)
+        arguments.delete("1.0", "end")
+        arguments.insert("1.0", "\n".join(args))
+        error.set("Examples fill in the fields but do not save or run anything.")
+
+    picker.bind("<<ComboboxSelected>>", load_example)
+
+    def save(use_command):
+        args = arguments.get("1.0", "end-1c").split("\n")
+        configured = [executable.get().strip(), *(arg for arg in args if arg)]
+        problem = CommandAgent(configured).check()
+        if problem:
+            error.set(problem)
+            return
+        try:
+            on_save(configured, use_command)
+        except OSError as exc:
+            error.set(f"Could not save settings: {exc}")
+            return
+        root.destroy()
+
+    ttk.Button(buttons, text="Cancel", command=root.destroy).pack(side="left", padx=4)
+    ttk.Button(buttons, text="Save", command=lambda: save(False)).pack(side="left", padx=4)
+    ttk.Button(buttons, text="Save and use", command=lambda: save(True)).pack(side="left")
+    root.bind("<Escape>", lambda _: root.destroy())
+    entry.focus_set()
+    root.mainloop()
+
+
+class RawTranscript(CommandAgent):
+    name = "Raw transcript"
+
+    def check(self):
+        return None
+
+    def clean(self, text):
+        return text
+
+
 AGENTS = {  # settings "agent": the key
     "claude": ("Claude Code", lambda settings: ClaudeCode()),
     "command": ("Custom command", lambda settings: CommandAgent(settings.get("agent_command", []))),
+    "raw": ("Raw transcript", lambda _: RawTranscript([])),
 }
 
 
 def chosen_agent(settings: dict | None = None) -> tuple[str, object]:
     settings = load_settings() if settings is None else settings
-    key = settings.get("agent") if settings.get("agent") in AGENTS else "claude"
+    key = settings.get("agent") if settings.get("agent") in AGENTS else ("raw" if LINUX else "claude")
     return key, AGENTS[key][1](settings)
 
 
 def preflight(terminal, agent) -> None:
     """Raises with a plain reason for the common ways startup fails, for the tray tooltip."""
-    import ctranslate2
     for problem in (terminal.check(), agent.check()):
         if problem:
             raise RuntimeError(problem)
-    if ctranslate2.get_cuda_device_count() == 0:
-        raise RuntimeError("no CUDA-capable NVIDIA GPU found")
+
+
+def load_speech_model(path, device, compute_type, verify=True):
+    if device == "cuda":
+        import ctranslate2
+        if not ctranslate2.get_cuda_device_count():
+            raise RuntimeError("No CUDA-capable NVIDIA GPU found")
+        if LINUX:
+            for library in ("libcublas.so.12", "libcudnn.so.9", "libcudnn_ops.so.9"):
+                ctypes.CDLL(library, mode=ctypes.RTLD_GLOBAL)
+    model = BatchedInferencePipeline(WhisperModel(str(path), device=device, compute_type=compute_type))
+    if device == "cuda" and verify:
+        # Loading a model does not prove this GPU can execute its kernels.
+        segments, _ = model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language=LANGUAGE,
+                                      beam_size=1, batch_size=1, clip_timestamps=[{"start": 0, "end": 1}])
+        list(segments)
+    return model
 
 
 # --- recording and transcription -------------------------------------------
@@ -1089,6 +1208,8 @@ class Dictation:
         with self.lock:
             if self.stream is not None:
                 return
+            if LINUX:
+                self.status = self.terminal.capture()
             self.chunks = []
             self.stream = sd.InputStream(
                 samplerate=SAMPLE_RATE, channels=1, dtype="float32",
@@ -1096,7 +1217,8 @@ class Dictation:
             )
             self.stream.start()
             self.on_state("recording")
-            self.status = PaneStatus(self.terminal, self.terminal.focused_pane())
+            if not LINUX:
+                self.status = PaneStatus(self.terminal, self.terminal.focused_pane())
             self.status.show("🎤 recording…")
         log.info("recording (pane %s)", self.status.pane_id)
 
@@ -1134,11 +1256,14 @@ class Dictation:
                 except Exception:
                     log.exception("cleanup failed; inserting the raw transcript")
             if text and status.pane_id is None:
-                log.info("no %s pane was focused; text not inserted", self.terminal.name)
+                log.info("no %s target was focused; text not inserted automatically", self.terminal.name)
         except Exception:
             log.exception("dictation failed")
         finally:
-            status.finish(text)
+            try:
+                status.finish(text)
+            except Exception:
+                log.exception("could not deliver transcript")
             with self.lock:
                 self.processing -= 1
             self._report_state()
@@ -1588,6 +1713,8 @@ def mic_icon(rgb: tuple) -> Image.Image:
 
 
 def starts_at_login() -> bool:
+    if LINUX:
+        return aziz_linux.autostart_path().exists()
     return STARTUP_LINK.exists()
 
 
@@ -1599,6 +1726,9 @@ def startup_command() -> tuple[str, str]:
 
 
 def set_start_at_login(enabled: bool) -> None:
+    if LINUX:
+        aziz_linux.set_start_at_login(enabled)
+        return
     """Adds or removes a Startup-folder shortcut that runs the app."""
     if not enabled:
         STARTUP_LINK.unlink(missing_ok=True)
@@ -1705,7 +1835,7 @@ def report_problem(hotkey_text: str) -> None:
     except OSError:
         tail = "(no log)"
     body = (f"**Aziz!Write!:** {VERSION} ({'exe' if FROZEN else 'from source'})\n"
-            f"**Windows:** {platform.platform()}\n**Shortcut:** {hotkey_text}\n\n"
+            f"**Platform:** {platform.platform()}\n**Shortcut:** {hotkey_text}\n\n"
             "**What happened, and what you expected:**\n\n\n\n"
             f"**Log, last lines:**\n```\n{tail}\n```\n")
     webbrowser.open(f"{ISSUES_URL}?{urllib.parse.urlencode({'body': body})}")
@@ -1839,7 +1969,7 @@ def check_for_updates(on_progress, on_quit) -> None:
 def downloaded_model_dir() -> Path | None:
     """The model's folder in the Hugging Face cache (models--…), if it is there."""
     try:
-        snapshot = Path(download_model(MODEL, local_files_only=True))
+        snapshot = Path(download_model(load_settings().get("model", MODEL), local_files_only=True))
     except Exception:
         return None
     return snapshot.parents[1] if snapshot.parents[1].name.startswith("models--") else None
@@ -1887,33 +2017,153 @@ def disable_and_clean_up(on_quit) -> None:
     on_quit()
 
 
+def open_file(path):
+    if LINUX:
+        subprocess.Popen(["xdg-open", str(path)])
+    else:
+        os.startfile(path)
+
+
+def speech_device(settings):
+    return settings.get("device", "cpu" if LINUX else "cuda")
+
+
+def speech_recommendation():
+    cores = os.cpu_count() or 1
+    ram = None
+    if LINUX:
+        try:
+            ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30
+        except (OSError, ValueError):
+            pass
+    model = "base" if cores <= 2 or (ram is not None and ram < 4) else "small"
+    specs = f"{cores} logical CPUs" + (f", {ram:.1f} GiB RAM" if ram is not None else "")
+    try:
+        result = subprocess.run(["nvidia-smi", "--id=0", "--query-gpu=name,memory.free,compute_cap",
+                                 "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                                check=True, timeout=3, creationflags=NO_WINDOW)
+        name, memory, capability = [field.strip() for field in result.stdout.strip().split(",")]
+        specs += f"; {name} ({memory} MiB free VRAM)"
+        if float(capability) >= 7.0 and int(memory) >= 2560:
+            return (MODEL if int(memory) >= 5000 else "small"), "cuda", specs
+    except (OSError, ValueError, subprocess.SubprocessError):
+        specs += "; NVIDIA GPU unavailable or not detected"
+    return model, "cpu", specs
+
+
+@tk_window
+def speech_settings_window():
+    import tkinter as tk
+    from tkinter import ttk
+    from faster_whisper.utils import available_models
+    from huggingface_hub.utils import validate_repo_id
+
+    recommended_model, recommended_device, specs = speech_recommendation()
+    settings = load_settings()
+    root = tk.Tk()
+    root.title("Aziz!Write! — Speech recognition")
+    frame = ttk.Frame(root, padding=16)
+    frame.pack(fill="both", expand=True)
+    model = tk.StringVar(value=settings.get("model", MODEL))
+    device = tk.StringVar(value=speech_device(settings))
+    status = tk.StringVar()
+    ttk.Label(frame, text=specs, wraplength=480).pack(anchor="w")
+
+    def recommend():
+        model.set(recommended_model)
+        device.set(recommended_device)
+
+    ttk.Button(frame, text=f"Use recommendation: {recommended_model} / {recommended_device.upper()}",
+               command=recommend).pack(anchor="w", pady=(6, 12))
+    ttk.Label(frame, text="Whisper model (or a CTranslate2 Hugging Face repo ID)").pack(anchor="w")
+    ttk.Combobox(frame, values=available_models(), textvariable=model).pack(fill="x", pady=(4, 8))
+    ttk.Label(frame, text="Run transcription on").pack(anchor="w")
+    ttk.Combobox(frame, values=("cpu", "cuda"), state="readonly", textvariable=device).pack(fill="x", pady=(4, 8))
+    ttk.Label(frame, text="Restart to apply. Setup can download the model if it’s not cached.",
+              wraplength=480).pack(anchor="w")
+    ttk.Label(frame, textvariable=status, wraplength=480).pack(anchor="w", pady=6)
+
+    def save():
+        selected = model.get().strip()
+        if selected not in available_models():
+            try:
+                if "/" not in selected:
+                    raise ValueError()
+                validate_repo_id(selected)
+            except ValueError:
+                status.set("Choose a listed model or enter a repo ID like owner/model.")
+                return
+        changes = {"model": selected, "device": device.get()}
+        if selected != load_settings().get("model", MODEL):
+            changes["model_dir"] = None
+        try:
+            update_settings(**changes)
+        except OSError as exc:
+            status.set(f"Could not save settings: {exc}")
+            return
+        status.set("Saved. Quit and relaunch Aziz!Write! to apply.")
+
+    buttons = ttk.Frame(frame)
+    buttons.pack(anchor="e")
+    ttk.Button(buttons, text="Close", command=root.destroy).pack(side="left", padx=5)
+    ttk.Button(buttons, text="Save", command=save).pack(side="left")
+    root.mainloop()
+
+
+def compare_transcription(model_name, device, audio):
+    started = time.monotonic()
+    if WINDOWS and device == "cuda" and CudaNeed().locate() is None:
+        raise RuntimeError("CUDA libraries not found; configure GPU transcription first")
+    model_files = ModelNeed(model_name)
+    path = download_model(model_name, local_files_only=False) if model_files.locate() is None else model_files.found
+    model = load_speech_model(path, device, "int8" if device == "cpu" else "auto", verify=False)
+    loaded = time.monotonic()
+    segments, _ = model.transcribe(audio, language=LANGUAGE, beam_size=1, batch_size=1)
+    raw = " ".join(segment.text.strip() for segment in segments).strip()
+    return raw, loaded - started, time.monotonic() - loaded
+
+
+@tk_window
+def model_comparison_window():
+    from aziz_compare import compare_window
+    compare_window(sd, np, SAMPLE_RATE, compare_transcription, chosen_agent)
+
+
 class Tray:
-    def __init__(self, on_quit, on_set_hotkey, on_select_agent, hotkey_text):
+    def __init__(self, on_quit, on_set_hotkey, on_select_agent, on_save_command, hotkey_text):
         self.hotkey_text = hotkey_text  # the current shortcut's name, for the menu and tooltip
         self.state = "loading"
         self.error = ""
+        self.agent_config_open = threading.Lock()
+        self.speech_config_open = threading.Lock()
+        self.comparison_open = threading.Lock()
+        self.on_save_command = on_save_command
         self.prompts_open = threading.Lock()  # held while the prompts window is open
         self.icons = {state: mic_icon(rgb) for state, (rgb, _) in TRAY_STATES.items()}
         ready = lambda _: self.state not in ("loading", "error")  # noqa: E731
 
         def agent_item(key: str, name: str) -> pystray.MenuItem:
-            return pystray.MenuItem(name, lambda: on_select_agent(key), radio=True,
+            return pystray.MenuItem(name, lambda: on_select_agent(key), radio=True, enabled=ready,
                                     checked=lambda _: chosen_agent()[0] == key)
 
-        agents = pystray.Menu(*(agent_item(key, name) for key, (name, _) in AGENTS.items()))
+        agents = pystray.Menu(*(agent_item(key, name) for key, (name, _) in AGENTS.items()),
+                              pystray.Menu.SEPARATOR,
+                              pystray.MenuItem("Configure custom command…", self._configure_agent))
         self.icon = pystray.Icon("aziz-write", self.icons["loading"], self._title(), menu=pystray.Menu(
             pystray.MenuItem(lambda _: f"Shortcut: {hotkey_text()}…", on_set_hotkey, enabled=ready),
-            pystray.MenuItem(lambda _: f"Agent: {AGENTS[chosen_agent()[0]][0]}", agents, enabled=ready),
+            pystray.MenuItem(lambda _: f"Agent: {AGENTS[chosen_agent()[0]][0]}", agents),
+            pystray.MenuItem("Speech recognition…", self._configure_speech),
+            pystray.MenuItem("Compare speech models…", self._compare_models),
             pystray.MenuItem(lambda _: f"Prompt: {current_prompt_name()}…", self._prompts),
             pystray.MenuItem("Start at login", self._toggle_login, checked=lambda _: starts_at_login()),
-            pystray.MenuItem("Install into Programs…", self._install, visible=lambda _: FROZEN and not installed()),
+            pystray.MenuItem("Install into Programs…", self._install, visible=lambda _: WINDOWS and FROZEN and not installed()),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Open log", lambda: os.startfile(LOG_PATH)),
+            pystray.MenuItem("Open log", lambda: open_file(LOG_PATH)),
             pystray.MenuItem("Report a problem…", lambda: report_problem(hotkey_text())),
             pystray.MenuItem(f"Version {VERSION}", None, enabled=False),
-            pystray.MenuItem("Check for updates…", self._check_for_updates),
+            pystray.MenuItem("Check for updates…", self._check_for_updates, visible=WINDOWS),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Disable and clean up…", self._clean_up),
+            pystray.MenuItem("Disable and clean up…", self._clean_up, visible=WINDOWS),
             pystray.MenuItem("Quit", self._quit),
         ))
         self.on_quit = on_quit
@@ -1923,6 +2173,36 @@ class Tray:
 
     def _install(self) -> None:
         threading.Thread(target=offer_install, args=(self._quit,), daemon=True).start()
+
+    def _compare_models(self) -> None:
+        def run():
+            if not self.comparison_open.acquire(blocking=False):
+                return
+            try:
+                model_comparison_window()
+            finally:
+                self.comparison_open.release()
+        threading.Thread(target=run, daemon=True).start()
+
+    def _configure_speech(self) -> None:
+        def run():
+            if not self.speech_config_open.acquire(blocking=False):
+                return
+            try:
+                speech_settings_window()
+            finally:
+                self.speech_config_open.release()
+        threading.Thread(target=run, daemon=True).start()
+
+    def _configure_agent(self) -> None:
+        def run():
+            if not self.agent_config_open.acquire(blocking=False):
+                return
+            try:
+                agent_command_window(self.on_save_command)
+            finally:
+                self.agent_config_open.release()
+        threading.Thread(target=run, daemon=True).start()
 
     def _prompts(self) -> None:
         if self.prompts_open.locked():
@@ -1946,6 +2226,16 @@ class Tray:
         self.state = state
         self.icon.icon = self.icons[state]
         self.icon.title = self._title()
+
+    def alert(self, message: str) -> None:
+        def show():
+            if self.icon.HAS_NOTIFICATION:
+                self.icon.notify(message, "Aziz!Write!")
+            elif LINUX and shutil.which("notify-send"):
+                subprocess.run(["notify-send", "Aziz!Write!", message], check=False)
+            else:
+                tell(message)
+        threading.Thread(target=show, daemon=True).start()
 
     def set_error(self, reason: str) -> None:
         """Red icon, the reason in the tooltip; the menu's Open log has the rest."""
@@ -1976,12 +2266,21 @@ class Tray:
 
 
 def already_running() -> bool:
+    if LINUX:
+        return aziz_linux.already_running()
     kernel32 = ctypes.windll.kernel32
     kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)  # held until exit
     return kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
 
 
 def main() -> None:
+    if not WINDOWS and not LINUX:
+        raise SystemExit("Supported desktops: Windows and XFCE on X11")
+    if LINUX:
+        if os.environ.get("XDG_SESSION_TYPE") != "x11" or "xfce" not in os.environ.get("XDG_CURRENT_DESKTOP", "").lower():
+            raise SystemExit("Aziz!Write! for Linux currently requires XFCE on X11")
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PROMPTS_PATH.parent.mkdir(parents=True, exist_ok=True)
     handlers = [logging.FileHandler(LOG_PATH, encoding="utf-8")]
     if sys.stdout is not None:  # None under pythonw and in the windowed exe
         handlers.append(logging.StreamHandler(sys.stdout))
@@ -1995,7 +2294,7 @@ def main() -> None:
 
     dictation = None
     ptt = None
-    hotkey = saved_hotkey()
+    hotkey = "Super+Q" if LINUX else saved_hotkey()
 
     def quit_app() -> None:
         if dictation is not None:
@@ -2004,6 +2303,9 @@ def main() -> None:
         os._exit(0)  # the keyboard hook and worker threads are not daemonic
 
     def set_hotkey() -> None:
+        if LINUX:
+            threading.Thread(target=tell, args=("Super+Q is managed in XFCE Keyboard → Application Shortcuts. Reassign the standalone Super_L Whisker shortcut if it intercepts Super.",), daemon=True).start()
+            return
         if ptt is not None:
             threading.Thread(target=change_hotkey, args=(ptt, tray.refresh), daemon=True).start()
 
@@ -2030,40 +2332,73 @@ def main() -> None:
         log.info("agent changed to %s", name)
         tray.refresh()
 
+    def save_command(command: list[str], use_command: bool) -> None:
+        active = chosen_agent()[0] == "command"
+        changes = {"agent_command": command}
+        if use_command:
+            changes["agent"] = "command"
+        update_settings(**changes)
+        if dictation is not None and (active or use_command):
+            old, dictation.cleanup = dictation.cleanup, CommandAgent(command)
+            old.close()
+        tray.refresh()
+
     tray = Tray(on_quit=quit_app, on_set_hotkey=set_hotkey, on_select_agent=select_agent,
-                hotkey_text=lambda: str(ptt.hotkey if ptt is not None else hotkey))
+                on_save_command=save_command,
+                hotkey_text=lambda: str(ptt.hotkey if WINDOWS and ptt is not None else hotkey))
 
     def load_and_listen(icon) -> None:
         nonlocal dictation, ptt
         icon.visible = True
         try:
-            if first_launch(hotkey, quit_app):
+            if WINDOWS and first_launch(hotkey, quit_app):
                 return  # restarting from the installed copy
-            cuda, model_files = CudaNeed(), ModelNeed()
-            missing = [need for need in (cuda, model_files) if need.locate() is None]
+            settings = load_settings()
+            device = speech_device(settings)
+            if device not in ("cpu", "cuda"):
+                raise ValueError('Set "device" to "cpu" or "cuda" in settings.json')
+            compute_type = ("int8" if device == "cpu" else
+                            settings.get("compute_type", "auto") if LINUX else "float16")
+            terminal = chosen_terminal()
+            agent_key, agent = chosen_agent()
+            if LINUX:
+                preflight(terminal, agent)
+            model_files = ModelNeed(settings.get("model", MODEL))
+            needs = (CudaNeed(), model_files) if WINDOWS and device == "cuda" else (model_files,)
+            missing = [need for need in needs if need.locate() is None]
             if missing:
                 log.info("setup needed: %s", ", ".join(need.title for need in missing))
                 tray.set_progress("setup needed; see the setup window")
                 if not setup_window(missing):
                     log.info("setup window closed; quitting")
                     quit_app()
-            terminal = chosen_terminal()
-            agent_key, agent = chosen_agent()
-            preflight(terminal, agent)
+            if WINDOWS:
+                preflight(terminal, agent)
             t = time.monotonic()
             tray.set_progress("loading the speech model…")
-            model = BatchedInferencePipeline(
-                WhisperModel(str(model_files.found), device="cuda", compute_type="float16"))
+            log.info("loading speech model on %s (%s)", device, compute_type)
+            try:
+                model = load_speech_model(model_files.found, device, compute_type)
+            except (OSError, RuntimeError, ValueError):
+                if device != "cuda":
+                    raise
+                log.exception("CUDA failed; retrying the speech model on CPU")
+                tray.alert("CUDA could not run the selected model. Trying CPU instead. See Open log for details.")
+                tray.set_progress("CUDA unavailable; loading on CPU…")
+                model = load_speech_model(model_files.found, "cpu", "int8")
+                device = "cpu"
             agent.start()
             dictation = Dictation(model, agent, terminal, tray.set_state)
-            ptt = PushToTalk(dictation, hotkey)
+            ptt = aziz_linux.PushToTalk(dictation, log) if LINUX else PushToTalk(dictation, hotkey)
             ptt.start()
-            log.info("model %s loaded in %.1fs from %s; %s cleans up, text goes to %s; hold %s to dictate",
-                     MODEL, time.monotonic() - t, model_files.found, agent.name, terminal.name, hotkey)
+            log.info("model %s loaded on %s in %.1fs from %s; %s cleans up, text goes to %s; hold %s to dictate",
+                     model_files.model, device, time.monotonic() - t, model_files.found,
+                     agent.name, terminal.name, hotkey)
             tray.set_state("idle")
         except Exception as e:
             log.exception("startup failed")
             tray.set_error(str(e))
+            tray.alert("Could not start speech recognition. See Open log in the tray for details.")
 
     tray.run(setup=lambda icon: threading.Thread(target=load_and_listen, args=(icon,), daemon=True).start())
 
